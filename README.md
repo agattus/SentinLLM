@@ -20,18 +20,20 @@ Existing solutions are heavy, complex to deploy, and slow down inference.
 ### Installation
 ```bash
 # Clone the repo
-git clone [https://github.com/](https://github.com/)[YOUR_USERNAME]/SentinLLM.git
+git clone https://github.com/agattus/SentinLLM.git
 cd SentinLLM
 
 # Install dependencies
 pip install spacy
 python -m spacy download en_core_web_sm
+```
 
 ### Usage (The Magic)
+```python
 from sentinllm import Sentinel
 
 # 1. Initialize the Guard
-# It automatically handles strict PII (SSN, Email, Phone).
+# It automatically handles strict PII (SSN, Email, Phone, Credit Card).
 # You just define which AI entities to look for (PERSON, ORG, GPE).
 guard = Sentinel(entities=["PERSON", "ORG", "GPE"])
 
@@ -48,16 +50,15 @@ safe_prompt, map_key = guard.sanitize(prompt)
 # 4. Rehydrate (What you see)
 final_email = guard.restore(llm_response, map_key)
 # Final Output: "Dear Arun Kumar, regarding the Barclays situation..."
+```
 
-###🛡️ Features
-Hybrid Engine: Uses Regex for precision (SSNs/IDs) and Spacy NLP for context (Names/Companies).
+### 🛡️ Features
+- **Hybrid Engine:** Uses Regex for precision (SSNs/IDs) and Spacy NLP for context (Names/Companies).
+- **Deterministic Tokenization:** Ensures the AI understands context (`[PERSON_1]` implies a human).
+- **Local-Only Processing:** No PII ever leaves your server.
 
-Deterministic Tokenization: Ensures the AI understands context ([PERSON_1] implies a human).
-
-Local-Only Processing: No PII ever leaves your server.
-
-###🤝 Contributing
+### 🤝 Contributing
 We welcome contributions! Please see CONTRIBUTING.md for details.
 
-###📜 License
+### 📜 License
 MIT
