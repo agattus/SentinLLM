@@ -1,5 +1,10 @@
 import re
-import spacy
+
+try:
+    import spacy
+except ImportError:
+    spacy = None
+
 
 class Sentinel:
     def __init__(self, entities=None, custom_patterns=None, validate_luhn=False):
@@ -15,8 +20,13 @@ class Sentinel:
         self.validate_luhn = validate_luhn
 
         # 1. Load the AI Brain (Lightweight English model) only when NLP entities are enabled
-        # We handle the import error gracefully for users who forgot to download the model
+        # We handle missing package/model errors gracefully with install instructions
         if self.target_entities:
+            if spacy is None:
+                raise ImportError(
+                    "spaCy is required for NLP entity detection. "
+                    "Install it with: pip install 'sentinllm[nlp]' && python -m spacy download en_core_web_sm"
+                )
             try:
                 self.nlp = spacy.load("en_core_web_sm")
             except OSError:

@@ -175,6 +175,16 @@ class TestSentinel(unittest.TestCase):
         with self.assertRaisesRegex(ImportError, "en_core_web_sm"):
             Sentinel(entities=["PERSON"])
 
+    def test_missing_spacy_package_raises_helpful_import_error(self):
+        with patch("sentinllm.guard.spacy", None):
+            with self.assertRaisesRegex(ImportError, r"sentinllm\[nlp\]"):
+                Sentinel(entities=["PERSON"])
+            # Regex-only mode still works without spaCy
+            guard = Sentinel(entities=[])
+            safe, entity_map = guard.sanitize("Email: test@example.com")
+            self.assertEqual(safe, "Email: [EMAIL_1]")
+            self.assertEqual(entity_map, {"[EMAIL_1]": "test@example.com"})
+
 
 if __name__ == "__main__":
     unittest.main()
