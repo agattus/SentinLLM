@@ -2,83 +2,125 @@ import re
 import spacy
 
 class Sentinel:
-    def __init__(self, entities=None, custom_patterns=None):
+    def __init__(self, entities=None, custom_patterns=None, validate_luhn=False):
         """
         Initialize the Sentinel guard.
-        :param entities: List of NLP entity types to redact (e.g., ['PERSON', 'ORG', 'GPE'])
+        :param entities: List of NLP entity types to redact (e.g., ['PERSON', 'ORG', 'GPE']).
+                         Pass an empty list [] for regex-only mode.
         :param custom_patterns: Dict of regex patterns for strict matching (e.g., {'SSN': r'...'})
+        :param validate_luhn: If True, only redact CREDIT_CARD matches that pass the Luhn check.
         """
-        # 1. Load the AI Brain (Lightweight English model)
-        # We handle the import error gracefully for users who forgot to download the model
-        try:
-            self.nlp = spacy.load("en_core_web_sm")
-        except OSError:
-            raise ImportError("Please download the model: python -m spacy download en_core_web_sm")
+        # Default NLP entities to look for (preserve explicit empty list for regex-only mode)
+        self.target_entities = list(entities) if entities is not None else ["PERSON", "ORG", "GPE"]
+        self.validate_luhn = validate_luhn
 
-        # Default NLP entities to look for
-        self.target_entities = entities if entities else ["PERSON", "ORG", "GPE"]
-        
-        # 2. Define Regex Patterns (Strict rules)
+        # 1. Load the AI Brain (Lightweight English model) only when NLP entities are enabled
+        # We handle the import error gracefully for users who forgot to download the model
+        if self.target_entities:
+            try:
+                self.nlp = spacy.load("en_core_web_sm")
+            except OSError:
+                raise ImportError("Please download the model: python -m spacy download en_core_web_sm")
+        else:
+            self.nlp = None
+
+        # 2. Define Regex Patterns (Strict rules, ordered most-specific first)
         # We merge default sensitive patterns with any custom ones the user provides
         self.patterns = {
-            "EMAIL": r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
-            "PHONE": r'\b\d{3}[-.]?\d{3}[-.]?\d{4}\b',
+            "EMAIL": r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b',
+            "CREDIT_CARD": r'\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b',
             "SSN": r'\b\d{3}-\d{2}-\d{4}\b',
-            "CREDIT_CARD": r'\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b'
+            "PHONE": r'(?<!\w)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}\b',
         }
         if custom_patterns:
             self.patterns.update(custom_patterns)
+
+    @staticmethod
+    def _is_valid_luhn(value):
+        """Return True if the digits in value pass the Luhn checksum."""
+        digits = [int(ch) for ch in value if ch.isdigit()]
+        if not digits:
+            return False
+        total = 0
+        for idx, digit in enumerate(reversed(digits)):
+            if idx % 2 == 1:
+                digit *= 2
+                if digit > 9:
+                    digit -= 9
+            total += digit
+        return total % 10 == 0
+
+    @staticmethod
+    def _overlaps(start, end, accepted_spans):
+        """Return True if [start, end) overlaps any existing accepted span."""
+        for existing_start, existing_end, _, _ in accepted_spans:
+            if start < existing_end and existing_start < end:
+                return True
+        return False
 
     def sanitize(self, text):
         """
         Redacts sensitive data using both AI (NER) and Regex.
         """
-        entity_map = {}
-        safe_text = text
-        counter = 1
+        accepted_spans = []
 
         # --- PHASE 1: REGEX (High Precision) ---
-        # We run regex first because it's strict (e.g., capture Email before AI thinks it's a Person)
+        # Run regex on the original text first so exact spans take priority over NER
         for label, pattern in self.patterns.items():
-            matches = re.findall(pattern, safe_text)
-            for match in matches:
-                if match in entity_map.values(): continue # Skip if already captured
-                
-                token = f"[{label}_{counter}]"
-                entity_map[token] = match
-                safe_text = safe_text.replace(match, token, 1)
-                counter += 1
+            for match in re.finditer(pattern, text):
+                start, end = match.span()
+                matched_text = match.group(0)
+                if start == end:
+                    continue
+                if label == "CREDIT_CARD" and self.validate_luhn and not self._is_valid_luhn(matched_text):
+                    continue
+                if self._overlaps(start, end, accepted_spans):
+                    continue
+                accepted_spans.append((start, end, label, matched_text))
 
         # --- PHASE 2: NLP / AI (Contextual) ---
-        # Now we let the AI read the text to find Names, Companies, etc.
-        doc = self.nlp(safe_text)
-        
-        # We iterate in reverse to avoid messing up indices when replacing
-        for ent in reversed(doc.ents):
-            if ent.label_ in self.target_entities:
-                # Skip if we already redacted this part via regex (overlap check)
-                if "[" in ent.text and "]" in ent.text:
+        # Run spaCy on the original text so NER sees unmodified context and exact offsets
+        if self.target_entities and self.nlp is not None:
+            doc = self.nlp(text)
+            for ent in doc.ents:
+                if ent.label_ not in self.target_entities:
                     continue
+                if ent.start_char == ent.end_char:
+                    continue
+                if self._overlaps(ent.start_char, ent.end_char, accepted_spans):
+                    continue
+                accepted_spans.append((ent.start_char, ent.end_char, ent.label_, ent.text))
 
-                token = f"[{ent.label_}_{counter}]"
-                
-                # Check if this exact string was already mapped to save tokens
-                # (Optional optimization, but for now we create unique tokens for safety)
-                entity_map[token] = ent.text
-                
-                # Replace the text. Note: String replace is risky if names are duplicates, 
-                # but valid for MVP. (Prod version would use index slicing).
-                safe_text = safe_text.replace(ent.text, token, 1)
+        # Assign tokens left-to-right, reusing tokens for duplicate sensitive values
+        accepted_spans.sort(key=lambda item: item[0])
+        entity_map = {}
+        value_to_token = {}
+        replacements = []
+        counter = 1
+
+        for start, end, label, matched_text in accepted_spans:
+            token = value_to_token.get(matched_text)
+            if token is None:
+                token = f"[{label}_{counter}]"
+                value_to_token[matched_text] = token
+                entity_map[token] = matched_text
                 counter += 1
+            replacements.append((start, end, token))
+
+        # Apply replacements from right to left using exact index slicing
+        safe_text = text
+        for start, end, token in reversed(replacements):
+            safe_text = safe_text[:start] + token + safe_text[end:]
 
         return safe_text, entity_map
 
     def restore(self, text, entity_map):
         """
-        Rehydrates the text by swapping tokens back to original data.
+        Rehydrates the text by swapping tokens back to original data in a single pass.
         """
-        restored_text = text
-        for token, original_value in entity_map.items():
-            restored_text = restored_text.replace(token, original_value)
-        
-        return restored_text
+        if not entity_map:
+            return text
+        pattern = re.compile(
+            "|".join(re.escape(token) for token in sorted(entity_map, key=len, reverse=True))
+        )
+        return pattern.sub(lambda match: entity_map[match.group(0)], text)
